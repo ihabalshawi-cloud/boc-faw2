@@ -3,9 +3,18 @@ import { Upload, FileText, FileImage, File, Trash2, Download, Filter, X, FolderO
 import { uploadToFirebaseStorage } from "./ProjectDocs";
 import { FIREBASE_STORAGE_BUCKET } from "../constants";
 import { useToast, useConfirm } from "../contexts";
+import { useGDrive } from "../gdrive";
 
 const FIREBASE_URL = "https://faop-scada-default-rtdb.asia-southeast1.firebasedatabase.app";
 const CATEGORIES = ["الكل", "مخطط هندسي", "وثيقة فنية", "دليل صيانة", "تقرير فحص", "أخرى"];
+const LOCAL_KEY = "maint_docs_local";
+
+function getLocalDocs() {
+  try { return JSON.parse(localStorage.getItem(LOCAL_KEY) || "[]"); } catch { return []; }
+}
+function saveLocalDocs(docs) {
+  try { localStorage.setItem(LOCAL_KEY, JSON.stringify(docs)); } catch {}
+}
 
 function formatSize(bytes) {
   if (!bytes) return "—";
@@ -29,6 +38,7 @@ function fileIcon(mimeType) {
 export default function MaintenanceDocsPage({ emp }) {
   const toast = useToast();
   const confirm = useConfirm();
+  const gDrive = useGDrive();
 
   const [docs, setDocs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -40,24 +50,26 @@ export default function MaintenanceDocsPage({ emp }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const fileRef = useRef(null);
 
-  useEffect(() => {
-    loadDocs();
-  }, []);
+  useEffect(() => { loadDocs(); }, []);
 
   async function loadDocs() {
     setLoading(true);
     try {
       const res = await fetch(`${FIREBASE_URL}/maint_docs.json`);
-      const data = await res.json();
-      if (data && typeof data === "object") {
-        const arr = Object.values(data).filter(Boolean).sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-        setDocs(arr);
+      if (res.ok) {
+        const data = await res.json();
+        const fbDocs = data && typeof data === "object"
+          ? Object.values(data).filter(Boolean)
+          : [];
+        const local = getLocalDocs();
+        const fbIds = new Set(fbDocs.map(d => d.id));
+        const merged = [...fbDocs, ...local.filter(d => !fbIds.has(d.id))];
+        setDocs(merged.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)));
       } else {
-        setDocs([]);
+        setDocs(getLocalDocs().sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)));
       }
     } catch {
-      toast?.("فشل تحميل الوثائق", "error");
-      setDocs([]);
+      setDocs(getLocalDocs().sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt)));
     } finally {
       setLoading(false);
     }
@@ -79,34 +91,64 @@ export default function MaintenanceDocsPage({ emp }) {
     setUploadPct(0);
     try {
       const ts = Date.now();
-      const storagePath = `maint_docs/${ts}_${selectedFile.name}`;
-      const result = await uploadToFirebaseStorage(selectedFile, storagePath, pct => setUploadPct(pct));
-
       const id = `maint_${ts}`;
+      let fileUrl = "", firebasePath = "", driveFileId = "", driveViewLink = "", storageType = "";
+
+      if (gDrive.isReady) {
+        // ── رفع إلى Google Drive ──────────────────────────────────────────────
+        const result = await gDrive.uploadFile(selectedFile, pct => setUploadPct(pct));
+        fileUrl = result.webContentLink || result.webViewLink;
+        driveFileId = result.id;
+        driveViewLink = result.webViewLink;
+        storageType = "google_drive";
+      } else {
+        // ── رفع إلى Firebase Storage ──────────────────────────────────────────
+        const storagePath = `maint_docs/${ts}_${selectedFile.name}`;
+        const result = await uploadToFirebaseStorage(selectedFile, storagePath, pct => setUploadPct(pct));
+        fileUrl = result.url;
+        firebasePath = result.path || storagePath;
+        storageType = "firebase";
+      }
+
       const doc = {
         id,
         name: form.name.trim(),
         category: form.category,
-        fileUrl: result.url,
-        firebasePath: result.path || storagePath,
+        fileUrl,
+        firebasePath,
+        driveFileId,
+        driveViewLink,
+        storageType,
         size: formatSize(selectedFile.size),
         uploadedBy: emp.name,
         uploadedAt: new Date().toISOString(),
         mimeType: selectedFile.type || "application/octet-stream",
       };
 
-      const dbRes = await fetch(`${FIREBASE_URL}/maint_docs/${id}.json`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(doc),
-      });
-      if (!dbRes.ok) throw new Error(`فشل حفظ البيانات في قاعدة البيانات (${dbRes.status})`);
+      // ── حفظ البيانات في Firebase DB ──────────────────────────────────────────
+      let savedToFb = false;
+      try {
+        const dbRes = await fetch(`${FIREBASE_URL}/maint_docs/${id}.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(doc),
+        });
+        savedToFb = dbRes.ok;
+      } catch {}
+
+      if (!savedToFb) {
+        // احتياطي: حفظ محلي
+        const local = getLocalDocs();
+        saveLocalDocs([doc, ...local]);
+        toast?.("⚠️ Firebase غير متاح — تم الحفظ محلياً على هذا الجهاز", "warning");
+      } else {
+        toast?.("تم رفع الوثيقة بنجاح ✅", "success");
+      }
 
       setDocs(prev => [doc, ...prev]);
       setForm({ name: "", category: "مخطط هندسي" });
       setSelectedFile(null);
       if (fileRef.current) fileRef.current.value = "";
-      toast?.("تم رفع الوثيقة بنجاح", "success");
     } catch (err) {
       toast?.("فشل رفع الملف: " + (err?.message || "خطأ غير معروف"), "error");
     } finally {
@@ -119,13 +161,18 @@ export default function MaintenanceDocsPage({ emp }) {
     const ok = await confirm(`هل تريد حذف "${doc.name}"؟`, { title: "حذف وثيقة", ok: "حذف", okClass: "bg-red-600" });
     if (!ok) return;
     try {
-      await fetch(`${FIREBASE_URL}/maint_docs/${doc.id}.json`, { method: "DELETE" });
+      await fetch(`${FIREBASE_URL}/maint_docs/${doc.id}.json`, { method: "DELETE" }).catch(() => {});
       if (doc.firebasePath) {
         await fetch(
           `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(FIREBASE_STORAGE_BUCKET)}/o/${encodeURIComponent(doc.firebasePath)}`,
           { method: "DELETE" }
         ).catch(() => {});
       }
+      if (doc.driveFileId && gDrive.isReady) {
+        await gDrive.deleteFile(doc.driveFileId).catch(() => {});
+      }
+      // حذف من التخزين المحلي إن وجد
+      saveLocalDocs(getLocalDocs().filter(d => d.id !== doc.id));
       setDocs(prev => prev.filter(d => d.id !== doc.id));
       toast?.("تم الحذف", "success");
     } catch {
@@ -137,9 +184,14 @@ export default function MaintenanceDocsPage({ emp }) {
 
   return (
     <div dir="rtl" className="space-y-6 max-w-5xl mx-auto">
-      <div className="flex items-center gap-3">
-        <FolderOpen size={22} className="text-primary"/>
-        <h2 className="text-xl font-bold">مخططات ووثائق الصيانة</h2>
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-3">
+          <FolderOpen size={22} className="text-primary"/>
+          <h2 className="text-xl font-bold">مخططات ووثائق الصيانة</h2>
+        </div>
+        <span className={`text-xs font-bold px-2 py-1 rounded-full ${gDrive.isReady ? "bg-emerald-100 text-emerald-700" : "bg-gray-100 text-gray-500"}`}>
+          {gDrive.isReady ? "☁️ Google Drive متصل" : "🔥 Firebase Storage"}
+        </span>
       </div>
 
       <form onSubmit={handleUpload} className="card border border-color rounded-2xl p-5 space-y-4">
@@ -192,14 +244,11 @@ export default function MaintenanceDocsPage({ emp }) {
         {uploading && (
           <div className="space-y-1">
             <div className="flex justify-between text-xs text-secondary">
-              <span>جاري الرفع...</span>
+              <span>جاري الرفع{gDrive.isReady ? " إلى Google Drive..." : "..."}</span>
               <span>{uploadPct}%</span>
             </div>
             <div className="w-full bg-gray-200 rounded-full h-2 overflow-hidden">
-              <div
-                className="bg-blue-500 h-2 rounded-full transition-all duration-200"
-                style={{ width: `${uploadPct}%` }}
-              />
+              <div className="bg-blue-500 h-2 rounded-full transition-all duration-200" style={{ width: `${uploadPct}%` }}/>
             </div>
           </div>
         )}
@@ -261,14 +310,16 @@ export default function MaintenanceDocsPage({ emp }) {
                     <span className="text-xs text-secondary">{doc.size}</span>
                     <span className="text-xs text-secondary">{doc.uploadedBy}</span>
                     <span className="text-xs text-secondary">{formatDate(doc.uploadedAt)}</span>
+                    {doc.storageType === "google_drive" && <span className="text-[10px] text-emerald-600 font-bold">☁️ Drive</span>}
+                    {!doc.storageType && doc.id && <span className="text-[10px] text-amber-600">📱 محلي</span>}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <a
-                    href={doc.fileUrl}
+                    href={doc.driveViewLink || doc.fileUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    title="تحميل"
+                    title="فتح / تحميل"
                     className="p-2 rounded-lg text-secondary hover:text-primary hover:bg-hover transition-colors"
                   >
                     <Download size={16}/>
