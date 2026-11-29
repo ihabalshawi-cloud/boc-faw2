@@ -122,6 +122,8 @@ const ICON_VIEWS = [
   {id:"maint_parts",label:"قطع الغيار"},{id:"maint_reports",label:"تقارير الصيانة"},
   {id:"maint_work_report",label:"تقرير العمل"},{id:"inventory",label:"الجرد"},
   {id:"furniture",label:"الأثاث"},{id:"projects",label:"المشاريع"},
+  {id:"maint_docs",label:"الوثائق"},{id:"maint_advisor",label:"المستشار الفني"},
+  {id:"maint_pump_guide",label:"دليل المضخة"},
 ];
 
 function ViewsPanel({ employees, setEmployees }) {
@@ -138,7 +140,8 @@ function ViewsPanel({ employees, setEmployees }) {
   useEffect(()=>{ loadFromFb(); },[]);
   const toggle = async (emp, vid) => {
     const cur = Array.isArray(vm[emp.id]) ? vm[emp.id] : (emp.allowedViews||[]);
-    const updated = cur.includes(vid) ? cur.filter(v=>v!==vid) : [...cur, vid];
+    const isAdding = !cur.includes(vid);
+    const updated = isAdding ? [...cur, vid] : cur.filter(v=>v!==vid);
     setVm(m=>({...m,[emp.id]:updated}));
     setEmployees(employees.map(e=>e.id===emp.id ? {...e,allowedViews:updated} : e));
     const ok = await FirebaseAPI.saveEmpViews(emp.id, updated);
@@ -148,6 +151,14 @@ function ViewsPanel({ employees, setEmployees }) {
       addToast("❌ فشل الحفظ في Firebase — تحقق من قواعد قاعدة البيانات", "warning");
     } else {
       addToast("✅ تم حفظ صلاحية الأيقونة", "success");
+      if (isAdding) {
+        const viewLabel = ICON_VIEWS.find(v=>v.id===vid)?.label || vid;
+        const existing = await FirebaseAPI.loadNotifications(emp.id) || [];
+        FirebaseAPI.saveNotifications(emp.id, [
+          ...existing,
+          { type:"icon_assigned", viewId:vid, viewLabel, timestamp:Date.now(), read:false }
+        ]);
+      }
     }
   };
   const nonAdmins = employees.filter(e=>e.role!=="admin"&&e.jobNum!=="728004"&&e.username!=="i.shawi");
