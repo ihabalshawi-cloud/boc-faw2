@@ -95,11 +95,12 @@ export default function MaintenanceDocsPage({ emp }) {
         mimeType: selectedFile.type || "application/octet-stream",
       };
 
-      await fetch(`${FIREBASE_URL}/maint_docs/${id}.json`, {
+      const dbRes = await fetch(`${FIREBASE_URL}/maint_docs/${id}.json`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(doc),
       });
+      if (!dbRes.ok) throw new Error(`فشل حفظ البيانات في قاعدة البيانات (${dbRes.status})`);
 
       setDocs(prev => [doc, ...prev]);
       setForm({ name: "", category: "مخطط هندسي" });
