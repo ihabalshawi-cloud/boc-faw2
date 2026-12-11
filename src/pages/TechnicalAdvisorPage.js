@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Send, Bot, User, AlertCircle, Trash2, Info } from "lucide-react";
-import { findAnswer } from "../data/advisorKnowledge";
 
 const SUGGESTIONS = [
   "كيف أشخّص عطل في محرك كهربائي؟",
@@ -83,14 +82,24 @@ export default function TechnicalAdvisorPage() {
     setMessages(updated);
     setLoading(true);
 
-    // Simulate thinking delay (600-900ms)
-    const delay = 600 + Math.random() * 300;
-    await new Promise(r => setTimeout(r, delay));
-
-    const answer = findAnswer(userText);
-    setMessages(prev => [...prev, { role: "assistant", content: answer }]);
-    setLoading(false);
-    setTimeout(() => inputRef.current?.focus(), 50);
+    try {
+      const res = await fetch("/api/advisor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: updated }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setMessages(prev => [...prev, { role: "assistant", content: data.reply }]);
+    } catch (err) {
+      setMessages(prev => [...prev, {
+        role: "assistant",
+        content: `⚠️ تعذّر الحصول على رد: ${err.message}`,
+      }]);
+    } finally {
+      setLoading(false);
+      setTimeout(() => inputRef.current?.focus(), 50);
+    }
   }
 
   function handleKeyDown(e) {
