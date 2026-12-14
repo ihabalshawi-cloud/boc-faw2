@@ -41,25 +41,36 @@ module.exports = async (req, res) => {
     return res.status(400).json({ error: "يجب أن تكون آخر رسالة من المستخدم" });
   }
 
-  try {
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+  // Try models in order until one works
+  const MODELS = ["llama3-70b-8192", "llama-3.1-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"];
+
+  const groqCall = (model) =>
+    fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
-      },
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model: "llama-3.3-70b-versatile",
+        model,
         max_tokens: 2048,
         messages: [{ role: "system", content: SYSTEM_PROMPT }, ...clean],
         stream: false,
       }),
     });
 
-    if (!response.ok) {
+  try {
+    let response, lastErr;
+    for (const model of MODELS) {
+      response = await groqCall(model);
+      if (response.ok) break;
       const err = await response.json().catch(() => ({}));
-      const msg = err?.error?.message || err?.error || `HTTP ${response.status}`;
-      return res.status(502).json({ error: `خطأ من خدمة Groq: ${msg}` });
+      lastErr = err?.error?.message || err?.error || `HTTP ${response.status}`;
+      // Only retry on model-not-found errors
+      if (!lastErr.includes("does not exist") && !lastErr.includes("not found") && response.status !== 404) {
+        return res.status(502).json({ error: `خطأ من خدمة Groq: ${lastErr}` });
+      }
+    }
+
+    if (!response.ok) {
+      return res.status(502).json({ error: `لا يوجد نموذج متاح في Groq حالياً: ${lastErr}` });
     }
 
     const data = await response.json();
